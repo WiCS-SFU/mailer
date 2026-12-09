@@ -1,0 +1,6 @@
+Hello,
+
+This is the example email body.
+
+Regards,
+Bianca 
