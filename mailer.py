@@ -42,7 +42,7 @@ def fail(msg, details=()):
     sys.exit(1)
 
 
-# Load template
+# ---------- Loading templates ------------
 def load_template(template):
     path = Path("templates", f"{template}.txt")
 
@@ -57,7 +57,7 @@ def load_template(template):
 
     return first_line.removeprefix("Subject:").strip(), body.strip()
 
-# Load recipients
+# ---------- Loading recipients -----------
 def load_recipients(path):
     if not Path(path).exists():
         fail(f"Recipients file not found: {path}", ["Include the .csv extension"])
@@ -82,7 +82,7 @@ def load_recipients(path):
         fail("Fix these in the CSV first:", problems)
     return rows
 
-# Build the email
+# ---------- Building email ---------------
 def build_message(subject, body, row, line_num):
     try:
         msg = EmailMessage()
@@ -96,7 +96,7 @@ def build_message(subject, body, row, line_num):
         name = e.args[0]
         fail(f"Template uses {{{name}}} but the CSV has no '{name}' column (line {line_num}).")
 
-# Connect to Gmail, re-prompting for the password until it works
+# --- Gmail connection & password entry ---
 def connect_and_login():
     while True:
         password = getpass(f"{yellow('?')} Gmail app password (leave blank to cancel): ").strip()
@@ -122,6 +122,7 @@ def connect_and_login():
             server.close()
         print(dim("  Try again, or leave the password blank to cancel.\n"))
 
+# ---------- Preview emails ---------------
 def print_preview(messages):
     for i, m in enumerate(messages, start=1):
         divider(f"Email {i} of {len(messages)}")
@@ -134,6 +135,7 @@ def print_preview(messages):
     print()
     info(f"Preview only. Nothing was sent. Add {bold('--send')} to send {len(messages)} emails.")
 
+# ---------- Mailer CLI program -----------
 def main():
     parser = argparse.ArgumentParser(description="Send templated emails from a CSV.")
     parser.add_argument("template", help="template name, e.g. sponsor_intro")
@@ -205,7 +207,7 @@ def main():
     print()
     divider("Summary")
     print()
-    
+
     if sent:
         success(f"{sent} sent")
     if failed:
