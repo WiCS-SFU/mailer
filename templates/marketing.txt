@@ -1,0 +1,7 @@
+Subject: Marketing template example
+Hi {organization},
+
+This is an email example.
+
+Best,
+SFU WiCS
