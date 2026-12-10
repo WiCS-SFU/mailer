@@ -1,10 +1,17 @@
-import argparse, csv, os, smtplib, sys, time
+import argparse, csv, io, os, re, smtplib, sys, time
 from getpass import getpass
 from pathlib import Path
 from email.message import EmailMessage
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 
 SENDER = "bianca.fbcd@gmail.com"
 REPLY_TO = "wics@sfu.ca"
+RECIPIENTS_SHEET = (
+    "https://docs.google.com/spreadsheets/d/"
+    "126LdY14auA0qRkq4G7XvWIQqrREELTT6j-I-PN4Cogk/edit?usp=sharing"
+)
 REQUIRED_COLUMNS = ["email", "organization"]
 
 WIDTH = 50
@@ -58,16 +65,75 @@ def load_template(template):
     return first_line.removeprefix("Subject:").strip(), body.strip()
 
 # ---------- Loading recipients -----------
-def load_recipients(path):
-    if not Path(path).exists():
-        fail(f"Recipients file not found: {path}", ["Include the .csv extension"])
+SHEETS_ID_RE = re.compile(
+    r"https?://docs\.google\.com/spreadsheets/d/([a-zA-Z0-9-_]+)"
+)
 
-    with open(path, newline="") as f:
-        reader = csv.DictReader(f)
-        missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
-        if missing:
-            fail(f"{path} is missing column(s): {', '.join(missing)}")
-        rows = list(reader)
+
+def sheets_export_url(url):
+    """Turn a browser Sheets URL into a CSV export URL."""
+    match = SHEETS_ID_RE.match(url.strip())
+    if not match:
+        fail(f"Invalid Google Sheets URL: {url}")
+
+    sheet_id = match.group(1)
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    gid = (query.get("gid") or [None])[0]
+    if gid is None and parsed.fragment.startswith("gid="):
+        gid = parsed.fragment.removeprefix("gid=")
+    if not gid:
+        gid = "0"
+
+    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+
+
+def fetch_sheets_csv(url):
+    export = sheets_export_url(url)
+    info("Downloading recipients from Google Sheet...")
+    content_type = ""
+    raw = b""
+    try:
+        with urlopen(export, timeout=30) as resp:
+            # Google sometimes returns HTML login/error pages instead of CSV
+            content_type = (resp.headers.get_content_type() or "").lower()
+            raw = resp.read()
+    except HTTPError as e:
+        if e.code in (401, 403):
+            fail(
+                "Couldn't download the Google Sheet (access denied).",
+                ["Share the sheet as Anyone with the link → Viewer"],
+            )
+        fail(f"Couldn't download the Google Sheet (HTTP {e.code}).")
+    except URLError as e:
+        fail(f"Couldn't download the Google Sheet: {e.reason}", ["Check your internet connection."])
+    except TimeoutError:
+        fail("Timed out downloading the Google Sheet.", ["Check your internet connection and try again."])
+
+    if "text/html" in content_type or raw.lstrip().startswith(b"<"):
+        fail(
+            "Google returned a web page instead of CSV.",
+            ["Share the sheet as Anyone with the link → Viewer"],
+        )
+
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        fail("Downloaded file is not valid UTF-8 CSV.")
+
+    if not text.strip():
+        fail("Google Sheet download was empty.")
+
+    success("Downloaded recipients from Google Sheet")
+    return text
+
+
+def parse_recipients(text):
+    reader = csv.DictReader(io.StringIO(text))
+    missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
+    if missing:
+        fail(f"Google Sheet is missing column(s): {', '.join(missing)}")
+    rows = list(reader)
 
     problems = []
     for line_num, row in enumerate(rows, start=2):  # line 1 is the header
@@ -79,8 +145,12 @@ def load_recipients(path):
         if row["email"] and "@" not in row["email"]:
             problems.append(f"Line {line_num}: '{row['email']}' is not a valid email")
     if problems:
-        fail("Fix these in the CSV first:", problems)
+        fail("Fix these in the Google Sheet first:", problems)
     return rows
+
+
+def load_recipients():
+    return parse_recipients(fetch_sheets_csv(RECIPIENTS_SHEET))
 
 # ---------- Building email ---------------
 def build_message(subject, body, row, line_num):
@@ -137,14 +207,13 @@ def print_preview(messages):
 
 # ---------- Mailer CLI program -----------
 def main():
-    parser = argparse.ArgumentParser(description="Send templated emails from a CSV.")
+    parser = argparse.ArgumentParser(description="Send templated emails from a Google Sheet.")
     parser.add_argument("template", help="template name, e.g. sponsor_intro")
-    parser.add_argument("recipients", help="CSV file with email,organization columns")
     parser.add_argument("--send", action="store_true", help="actually send (default is preview)")
     args = parser.parse_args()
 
     subject, body = load_template(args.template)
-    rows = load_recipients(args.recipients)
+    rows = load_recipients()
 
     # Build everything first so any problem is caught before anything is sent
     messages = [
@@ -154,7 +223,7 @@ def main():
     print()
     print(bold("WiCS Mailer"))
     print(f"{dim('Template:')}   {args.template}")
-    print(f"{dim('Recipients:')} {args.recipients} ({len(messages)} emails)")
+    print(f"{dim('Recipients:')} Google Sheet ({len(messages)} emails)")
     print(f"{dim('From:')}       {SENDER}")
     print(f"{dim('Reply-To:')}   {REPLY_TO}\n")
 
@@ -217,8 +286,9 @@ def main():
     else:
         success(bold("All emails sent!"))
 
-try:
-    main()
-except KeyboardInterrupt:
-    print()
-    warn("Cancelled.")
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
+        warn("Cancelled.")
