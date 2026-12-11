@@ -3,8 +3,7 @@ from getpass import getpass
 from pathlib import Path
 from email.message import EmailMessage
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 SENDER = "bianca.fbcd@gmail.com"
 REPLY_TO = "wics@sfu.ca"
@@ -12,6 +11,16 @@ RECIPIENTS_SHEET = (
     "https://docs.google.com/spreadsheets/d/"
     "126LdY14auA0qRkq4G7XvWIQqrREELTT6j-I-PN4Cogk/edit?usp=sharing"
 )
+# Each type has its own Sheet tab and CC list.
+# SENDER and REPLY_TO above apply to every type.
+TYPES = {
+    "marketing": {
+        "tab": "Marketing",
+        "cc": [
+            "fbd1@sfu.ca",
+        ],
+    },
+}
 REQUIRED_COLUMNS = ["email", "organization"]
 
 WIDTH = 50
@@ -68,36 +77,27 @@ def load_template(template):
 SHEETS_ID_RE = re.compile(
     r"https?://docs\.google\.com/spreadsheets/d/([a-zA-Z0-9-_]+)"
 )
+# htmlview lists tabs as: items.push({name: "Marketing", ... gid: "0", ...})
+SHEET_TAB_RE = re.compile(
+    r'name:\s*"([^"]+)"[^}]*?\bgid:\s*"([^"]+)"',
+    re.DOTALL,
+)
 
 
-def sheets_export_url(url):
-    """Turn a browser Sheets URL into a CSV export URL."""
+def spreadsheet_id(url):
     match = SHEETS_ID_RE.match(url.strip())
     if not match:
         fail(f"Invalid Google Sheets URL: {url}")
-
-    sheet_id = match.group(1)
-    parsed = urlparse(url)
-    query = parse_qs(parsed.query)
-    gid = (query.get("gid") or [None])[0]
-    if gid is None and parsed.fragment.startswith("gid="):
-        gid = parsed.fragment.removeprefix("gid=")
-    if not gid:
-        gid = "0"
-
-    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    return match.group(1)
 
 
-def fetch_sheets_csv(url):
-    export = sheets_export_url(url)
-    info("Downloading recipients from Google Sheet...")
-    content_type = ""
-    raw = b""
+def http_get(url):
+    req = Request(url, headers={"User-Agent": "WiCS-Mailer/1.0"})
     try:
-        with urlopen(export, timeout=30) as resp:
-            # Google sometimes returns HTML login/error pages instead of CSV
+        with urlopen(req, timeout=30) as resp:
             content_type = (resp.headers.get_content_type() or "").lower()
             raw = resp.read()
+            return content_type, raw
     except HTTPError as e:
         if e.code in (401, 403):
             fail(
@@ -110,6 +110,64 @@ def fetch_sheets_csv(url):
     except TimeoutError:
         fail("Timed out downloading the Google Sheet.", ["Check your internet connection and try again."])
 
+
+def spreadsheet_meta(sheet_id):
+    """Return (document_title, {tab_name: gid}) from the public htmlview page."""
+    htmlview = f"https://docs.google.com/spreadsheets/d/{sheet_id}/htmlview"
+    _, raw = http_get(htmlview)
+    text = raw.decode("utf-8", errors="replace")
+
+    title_match = re.search(r"<title>([^<]+)</title>", text)
+    title = (title_match.group(1) if title_match else "").strip()
+    title = re.sub(r"\s*-\s*Google\s+(?:Drive|Sheets)\s*$", "", title).strip()
+    if not title:
+        title = "Google Sheet"
+
+    tabs = {name: gid for name, gid in SHEET_TAB_RE.findall(text)}
+    if not tabs:
+        fail(
+            "Couldn't find any tabs in the Google Sheet.",
+            [
+                "Share the sheet as Anyone with the link → Viewer",
+                "Open the link in a browser and confirm the tabs load",
+            ],
+        )
+    return title, tabs
+
+
+def resolve_tab_gid(sheet_id, tab_name):
+    title, tabs = spreadsheet_meta(sheet_id)
+    if tab_name in tabs:
+        return title, tabs[tab_name]
+
+    # Case-insensitive fallback
+    lowered = {name.lower(): gid for name, gid in tabs.items()}
+    if tab_name.lower() in lowered:
+        return title, lowered[tab_name.lower()]
+
+    available = ", ".join(sorted(tabs))
+    fail(
+        f"Tab '{tab_name}' not found in the Google Sheet.",
+        [f"Available tabs: {available}", "Update TYPES in mailer.py"],
+    )
+
+
+def sheets_export_url(url, tab_name):
+    """Build a CSV export URL for a named tab (resolved to gid)."""
+    sheet_id = spreadsheet_id(url)
+    title, gid = resolve_tab_gid(sheet_id, tab_name)
+    export = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/export"
+        f"?format=csv&gid={gid}"
+    )
+    return title, export
+
+
+def fetch_sheets_csv(url, tab_name):
+    title, export = sheets_export_url(url, tab_name)
+    info("Loading recipient emails...")
+    content_type, raw = http_get(export)
+
     if "text/html" in content_type or raw.lstrip().startswith(b"<"):
         fail(
             "Google returned a web page instead of CSV.",
@@ -119,52 +177,101 @@ def fetch_sheets_csv(url):
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        fail("Downloaded file is not valid UTF-8 CSV.")
+        fail("Loaded file is not valid UTF-8 CSV.")
 
     if not text.strip():
-        fail("Google Sheet download was empty.")
+        fail(f"Google Sheet tab '{tab_name}' download was empty.")
 
-    success("Downloaded recipients from Google Sheet")
+    success(f"Loaded recipients from '{title}' (Tab: '{tab_name}')")
     return text
 
 
 def parse_recipients(text):
     reader = csv.DictReader(io.StringIO(text))
-    missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
+    if not reader.fieldnames:
+        fail("Google Sheet has no header row.")
+
+    # Normalize headers (trim whitespace / BOM leftovers)
+    fieldnames = [(name or "").strip() for name in reader.fieldnames]
+    reader.fieldnames = fieldnames
+
+    missing = [c for c in REQUIRED_COLUMNS if c not in fieldnames]
     if missing:
         fail(f"Google Sheet is missing column(s): {', '.join(missing)}")
-    rows = list(reader)
 
+    rows = []
     problems = []
-    for line_num, row in enumerate(rows, start=2):  # line 1 is the header
+    for line_num, raw_row in enumerate(reader, start=2):  # line 1 is the header
+        row = {(k or "").strip(): (v or "").strip() for k, v in raw_row.items()}
+
+        # Skip fully blank rows (common trailing rows in Sheets exports)
+        if not any(row.get(c) for c in REQUIRED_COLUMNS):
+            continue
+
         for col in REQUIRED_COLUMNS:
-            value = (row[col] or "").strip()
+            value = row.get(col, "")
             if not value:
                 problems.append(f"Line {line_num}: '{col}' is blank")
             row[col] = value
-        if row["email"] and "@" not in row["email"]:
+
+        if row.get("email") and "@" not in row["email"]:
             problems.append(f"Line {line_num}: '{row['email']}' is not a valid email")
+
+        # Leave other columns available for template placeholders
+        rows.append(row)
+
     if problems:
         fail("Fix these in the Google Sheet first:", problems)
+    if not rows:
+        fail("Google Sheet has no recipient rows.")
     return rows
 
 
-def load_recipients():
-    return parse_recipients(fetch_sheets_csv(RECIPIENTS_SHEET))
+def type_config(type_name):
+    cfg = TYPES.get(type_name)
+    if not cfg:
+        known = ", ".join(sorted(TYPES)) or "(none)"
+        fail(
+            f"Unknown type '{type_name}'.",
+            [f"Known types: {known}", "Add it to TYPES in mailer.py"],
+        )
+
+    tab = (cfg.get("tab") or "").strip()
+    if not tab:
+        fail(f"Type '{type_name}' is missing a 'tab' in TYPES.")
+
+    cc = []
+    for addr in cfg.get("cc") or []:
+        addr = str(addr).strip()
+        if not addr:
+            continue
+        if "@" not in addr:
+            fail(f"Type '{type_name}' has invalid CC address: '{addr}'")
+        cc.append(addr)
+
+    return {"tab": tab, "cc": cc}
+
+
+def load_recipients(type_name):
+    cfg = type_config(type_name)
+    rows = parse_recipients(fetch_sheets_csv(RECIPIENTS_SHEET, cfg["tab"]))
+    return rows, cfg
 
 # ---------- Building email ---------------
-def build_message(subject, body, row, line_num):
+def build_message(subject, body, row, line_num, cc=()):
     try:
         msg = EmailMessage()
         msg["Subject"] = subject.format(**row)
         msg["From"] = SENDER
         msg["To"] = row["email"]
+        if cc:
+            msg["Cc"] = ", ".join(cc)
         msg["Reply-To"] = REPLY_TO
         msg.set_content(body.format(**row))
         return msg
     except KeyError as e:
         name = e.args[0]
-        fail(f"Template uses {{{name}}} but the CSV has no '{name}' column (line {line_num}).")
+        fail(f"Template uses {{{name}}} but the Google Sheet has no '{name}' column (line {line_num}).")
 
 # --- Gmail connection & password entry ---
 def connect_and_login():
@@ -198,6 +305,8 @@ def print_preview(messages):
         divider(f"Email {i} of {len(messages)}")
         print()
         print(f"{bold('To:')}      {m['To']}")
+        if m.get("Cc"):
+            print(f"{bold('Cc:')}      {m['Cc']}")
         print(f"{bold('Subject:')} {m['Subject']}\n")
         print(m.get_content().strip())
         print()
@@ -208,22 +317,24 @@ def print_preview(messages):
 # ---------- Mailer CLI program -----------
 def main():
     parser = argparse.ArgumentParser(description="Send templated emails from a Google Sheet.")
-    parser.add_argument("template", help="template name, e.g. sponsor_intro")
+    parser.add_argument("template", help="type/template name, e.g. marketing")
     parser.add_argument("--send", action="store_true", help="actually send (default is preview)")
     args = parser.parse_args()
 
     subject, body = load_template(args.template)
-    rows = load_recipients()
+    rows, cfg = load_recipients(args.template)
 
     # Build everything first so any problem is caught before anything is sent
     messages = [
-        build_message(subject, body, row, i) for i, row in enumerate(rows, start=2)
+        build_message(subject, body, row, i, cc=cfg["cc"])
+        for i, row in enumerate(rows, start=2)
     ]
 
     print()
     print(bold("WiCS Mailer"))
-    print(f"{dim('Template:')}   {args.template}")
-    print(f"{dim('Recipients:')} Google Sheet ({len(messages)} emails)")
+    print(f"{dim('Type:')}       {args.template}")
+    print(f"{dim('Recipients:')} Google Sheet / {cfg['tab']} ({len(messages)} emails)")
+    print(f"{dim('Cc:')}         {', '.join(cfg['cc']) if cfg['cc'] else '(none)'}")
     print(f"{dim('From:')}       {SENDER}")
     print(f"{dim('Reply-To:')}   {REPLY_TO}\n")
 
