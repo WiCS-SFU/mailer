@@ -4,6 +4,7 @@ from pathlib import Path
 from email.message import EmailMessage
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from html import escape
 
 SENDER = "bianca.fbcd@gmail.com"
 REPLY_TO = "wics@sfu.ca"
@@ -258,21 +259,43 @@ def load_recipients(type_name):
     return rows, cfg
 
 # ---------- Building email ---------------
-def build_message(subject, body, row, line_num, cc=()):
+def build_message(subject, body, row, line_num, cc=(), html_body=None):
     try:
         msg = EmailMessage()
         msg["Subject"] = subject.format(**row)
         msg["From"] = SENDER
         msg["To"] = row["email"]
+
         if cc:
             msg["Cc"] = ", ".join(cc)
+
         msg["Reply-To"] = REPLY_TO
-        msg.set_content(body.format(**row))
+
+        if html_body is not None:
+            safe_row = {
+                key: escape(value)
+                for key, value in row.items()
+            }
+
+            rendered_html = re.sub(
+                r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}",
+                lambda match: safe_row[match.group(1)],
+                html_body
+            )
+
+            msg.set_content(rendered_html, subtype="html")
+
+        else:
+            msg.set_content(body.format(**row))
+
         return msg
+
     except KeyError as e:
         name = e.args[0]
-        fail(f"Template uses {{{name}}} but the Google Sheet has no '{name}' column (line {line_num}).")
-
+        fail(
+            f"Template uses {{{name}}} but the Google Sheet "
+            f"has no '{name}' column (line {line_num})."
+        )
 # --- Gmail connection & password entry ---
 def connect_and_login():
     while True:
@@ -301,6 +324,16 @@ def connect_and_login():
 
 # ---------- Preview emails ---------------
 def print_preview(messages):
+    if messages:
+        html_part = messages[0].get_body(preferencelist=("html",))
+
+        if html_part:
+            Path("preview.html").write_text(
+                html_part.get_content(),
+                encoding="utf-8"
+            )
+            info("HTML preview saved to preview.html")
+
     for i, m in enumerate(messages, start=1):
         divider(f"Email {i} of {len(messages)}")
         print()
@@ -308,8 +341,11 @@ def print_preview(messages):
         if m.get("Cc"):
             print(f"{bold('Cc:')}      {m['Cc']}")
         print(f"{bold('Subject:')} {m['Subject']}\n")
-        print(m.get_content().strip())
-        print()
+        if m.get_content_type() == "text/html":
+            info("HTML email — open preview.html to view")
+        else:
+            print(m.get_content().strip())
+    print()
     divider()
     print()
     info(f"Preview only. Nothing was sent. Add {bold('--send')} to send {len(messages)} emails.")
@@ -319,14 +355,45 @@ def main():
     parser = argparse.ArgumentParser(description="Send templated emails from a Google Sheet.")
     parser.add_argument("template", help="type/template name, e.g. marketing")
     parser.add_argument("--send", action="store_true", help="actually send (default is preview)")
+    parser.add_argument(
+        "--html",
+        nargs="?",
+        const="default",
+        default=None,
+        metavar="FILE",
+        help="send an HTML template (optional filename)"
+    )    
     args = parser.parse_args()
 
     subject, body = load_template(args.template)
+
+    html_body = None
+
+    if args.html:
+        filename = (
+            f"{args.template}.html"
+            if args.html == "default"
+            else args.html
+        )
+
+        html_path = Path("templates", filename)
+
+        if not html_path.exists():
+            fail(f"HTML template not found: {html_path}")
+
+        html_body = html_path.read_text(encoding="utf-8")
     rows, cfg = load_recipients(args.template)
 
     # Build everything first so any problem is caught before anything is sent
     messages = [
-        build_message(subject, body, row, i, cc=cfg["cc"])
+        build_message(
+            subject,
+            body,
+            row,
+            i,
+            cc=cfg["cc"],
+            html_body=html_body
+        )
         for i, row in enumerate(rows, start=2)
     ]
 
